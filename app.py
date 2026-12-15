@@ -1,4 +1,4 @@
-from flask import Flask, request, redirect, url_for
+from flask import Flask, request, redirect, session
 import cv2
 import numpy as np
 from datetime import datetime
@@ -6,8 +6,10 @@ import os
 import json
 
 app = Flask(__name__)
+app.secret_key = "cle_secrete_poignee_intelligente_2026"
+CODE_PIN = "1234"
 
-# Dossiers absolus sur PythonAnywhere (pour que les photos restent visibles)
+# Dossiers absolus sur PythonAnywhere
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 INTRUS_DIR = os.path.join(STATIC_DIR, "intrus")
@@ -38,7 +40,7 @@ def sauvegarder_log(statut_texte, methode, photo_url=None):
         "methode": methode,
         "photo": photo_url
     })
-    logs = logs[:20]  # Garde les 20 derniers événements
+    logs = logs[:20]
     with open(LOGS_FILE, "w", encoding="utf-8") as f:
         json.dump(logs, f, ensure_ascii=False, indent=2)
 
@@ -72,9 +74,56 @@ def comparer_visages(img_bytes):
     score = cv2.matchTemplate(visage_test, ref_crop, cv2.TM_CCOEFF_NORMED)[0][0]
     return (score > 0.45), f"Score : {score:.2f}"
 
+# --- 0. PAGE DE CONNEXION PAR CODE PIN ---
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    erreur = ""
+    if request.method == "POST":
+        pin_saisi = request.form.get("pin", "")
+        if pin_saisi == CODE_PIN:
+            session["connecte"] = True
+            return redirect("/")
+        else:
+            erreur = "<p style='color:#f87171; font-weight:bold;'>❌ Code PIN incorrect</p>"
+
+    return f"""
+    <!DOCTYPE html>
+    <html lang="fr">
+    <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Accès Sécurisé - MaPoignée</title>
+        <style>
+            body {{ font-family: Arial, sans-serif; background: #0f172a; color: white; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; padding: 16px; }}
+            .login-box {{ background: #1e293b; padding: 28px; border-radius: 16px; width: 100%; max-width: 340px; text-align: center; box-shadow: 0 8px 20px rgba(0,0,0,0.4); }}
+            input[type=password] {{ width: 100%; padding: 14px; font-size: 22px; text-align: center; letter-spacing: 8px; border-radius: 10px; border: 2px solid #334155; background: #0f172a; color: white; margin: 14px 0; box-sizing: border-box; }}
+            button {{ width: 100%; padding: 14px; border: none; border-radius: 10px; font-size: 16px; font-weight: bold; background: #2563eb; color: white; cursor: pointer; }}
+        </style>
+    </head>
+    <body>
+        <div class="login-box">
+            <h2>🔐 MaPoignée Connectée</h2>
+            <p style="color:#94a3b8; font-size:14px;">Entrez votre code PIN pour accéder au panneau de contrôle</p>
+            {erreur}
+            <form method="post">
+                <input type="password" name="pin" inputmode="numeric" maxlength="6" placeholder="••••" required autofocus>
+                <button type="submit">Déverrouiller</button>
+            </form>
+        </div>
+    </body>
+    </html>
+    """
+
+@app.route("/logout", methods=["GET"])
+def logout():
+    session.pop("connecte", None)
+    return redirect("/login")
+
 # --- 1. INTERFACE APPLICATION MOBILE ---
 @app.route("/", methods=["GET"])
 def interface_mobile():
+    if not session.get("connecte"):
+        return redirect("/login")
+
     visage_existe = os.path.exists(REF_FACE_PATH)
     couleur = "#16a34a" if etat_porte["statut"] == "OUVERTE" else "#dc2626"
 
@@ -122,8 +171,10 @@ def interface_mobile():
         <style>
             body {{ font-family: Arial, sans-serif; background: #0f172a; color: white; margin: 0; padding: 16px; }}
             .card {{ background: #1e293b; border-radius: 14px; padding: 18px; margin-bottom: 16px; box-shadow: 0 4px 10px rgba(0,0,0,0.3); }}
-            h1 {{ font-size: 21px; margin-top: 0; text-align: center; }}
+            h1 {{ font-size: 20px; margin: 0; }}
             h3 {{ margin-top: 0; font-size: 17px; }}
+            .top-bar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }}
+            .logout-btn {{ background: #334155; color: #e2e8f0; text-decoration: none; padding: 6px 12px; border-radius: 8px; font-size: 13px; }}
             .badge {{ display: inline-block; padding: 6px 14px; border-radius: 20px; background: {couleur}; font-weight: bold; font-size: 14px; }}
             button {{ width: 100%; padding: 13px; border: none; border-radius: 10px; font-size: 15px; font-weight: bold; cursor: pointer; margin-top: 10px; }}
             .btn-open {{ background: #2563eb; color: white; }}
@@ -134,7 +185,10 @@ def interface_mobile():
     </head>
     <body>
         <div class="card">
-            <h1>🚪 MaPoignée Connectée</h1>
+            <div class="top-bar">
+                <h1>🚪 MaPoignée Connectée</h1>
+                <a href="/logout" class="logout-btn">🔒 Verrouiller</a>
+            </div>
             <p style="text-align:center;">Statut actuel : <span class="badge">{etat_porte["statut"]}</span></p>
             <form action="/ouvrir-distance" method="post">
                 <button class="btn-open" type="submit">🔓 Ouvrir la porte à distance</button>
@@ -156,6 +210,8 @@ def interface_mobile():
 
 @app.route("/enregistrer-visage", methods=["POST"])
 def enregistrer_visage():
+    if not session.get("connecte"):
+        return redirect("/login")
     if "photo" in request.files:
         photo = request.files["photo"]
         photo.save(REF_FACE_PATH)
@@ -164,6 +220,8 @@ def enregistrer_visage():
 
 @app.route("/supprimer-visage", methods=["POST"])
 def supprimer_visage():
+    if not session.get("connecte"):
+        return redirect("/login")
     if os.path.exists(REF_FACE_PATH):
         os.remove(REF_FACE_PATH)
         sauvegarder_log("Visage autorisé supprimé", "Application Mobile")
@@ -171,12 +229,14 @@ def supprimer_visage():
 
 @app.route("/ouvrir-distance", methods=["POST"])
 def ouvrir_distance():
+    if not session.get("connecte"):
+        return redirect("/login")
     etat_porte["statut"] = "OUVERTE"
     etat_porte["ouverture_demandee"] = True
     sauvegarder_log("Accès AUTORISÉ (Ouverture manuelle)", "Application Mobile")
     return redirect("/")
 
-# --- 2. ROUTES POUR L'ESP32-CAM ---
+# --- 2. ROUTES LIBRES POUR L'ESP32-CAM ---
 @app.route("/verifier-visage", methods=["POST"])
 def verifier_visage():
     if "file" not in request.files:
@@ -196,7 +256,6 @@ def verifier_visage():
         sauvegarder_log(f"Tentative BLOQUÉE ({detail})", "Reconnaissance Faciale", f"/static/intrus/{nom_fichier}")
         return "REFUSE", 200
 
-# Route appelée par l'ESP32-CAM quand RFID ou Empreinte échoue (remplace ntfy.sh)
 @app.route("/alerte-intrusion", methods=["POST"])
 def alerte_intrusion():
     methode = request.form.get("methode", "Badge RFID / Empreinte")

@@ -4,6 +4,7 @@ import numpy as np
 from datetime import datetime
 import os
 import json
+import time
 
 app = Flask(__name__)
 app.secret_key = "cle_secrete_poignee_intelligente_2026"
@@ -19,11 +20,16 @@ REF_FACE_PATH = os.path.join(STATIC_DIR, "visage_autorise.jpg")
 LOGS_FILE = os.path.join(BASE_DIR, "historique.json")
 
 etat_porte = {
-    "statut": "FERMÉE",
-    "ouverture_demandee": False
+    "ouverture_demandee": False,
+    "fin_ouverture": 0  # Timestamp jusqu'auquel la porte reste ouverte (5 secondes)
 }
 
 face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+
+def get_statut_actuel():
+    if time.time() < etat_porte["fin_ouverture"]:
+        return "OUVERTE"
+    return "FERMÉE"
 
 def charger_logs():
     if os.path.exists(LOGS_FILE):
@@ -31,16 +37,17 @@ def charger_logs():
             return json.load(f)
     return []
 
-def sauvegarder_log(statut_texte, methode, photo_url=None):
+def sauvegarder_log(statut_texte, methode, est_alerte=False, photo_url=None):
     logs = charger_logs()
     maintenant = datetime.now().strftime("%d/%m/%Y à %H:%M:%S")
     logs.insert(0, {
         "date_heure": maintenant,
         "statut": statut_texte,
         "methode": methode,
+        "est_alerte": est_alerte,
         "photo": photo_url
     })
-    logs = logs[:20]
+    logs = logs[:40]
     with open(LOGS_FILE, "w", encoding="utf-8") as f:
         json.dump(logs, f, ensure_ascii=False, indent=2)
 
@@ -79,12 +86,10 @@ def comparer_visages(img_bytes):
 def login():
     erreur = ""
     if request.method == "POST":
-        pin_saisi = request.form.get("pin", "")
-        if pin_saisi == CODE_PIN:
+        if request.form.get("pin", "") == CODE_PIN:
             session["connecte"] = True
             return redirect("/")
-        else:
-            erreur = "<p style='color:#f87171; font-weight:bold;'>❌ Code PIN incorrect</p>"
+        erreur = "<p style='color:#f87171; font-weight:bold;'>❌ Code PIN incorrect</p>"
 
     return f"""
     <!DOCTYPE html>
@@ -102,7 +107,7 @@ def login():
     <body>
         <div class="login-box">
             <h2>🔐 MaPoignée Connectée</h2>
-            <p style="color:#94a3b8; font-size:14px;">Entrez votre code PIN pour accéder au panneau de contrôle</p>
+            <p style="color:#94a3b8; font-size:14px;">Entrez votre code PIN pour accéder au panneau</p>
             {erreur}
             <form method="post">
                 <input type="password" name="pin" inputmode="numeric" maxlength="6" placeholder="••••" required autofocus>
@@ -124,8 +129,9 @@ def interface_mobile():
     if not session.get("connecte"):
         return redirect("/login")
 
+    statut_now = get_statut_actuel()
+    couleur = "#16a34a" if statut_now == "OUVERTE" else "#dc2626"
     visage_existe = os.path.exists(REF_FACE_PATH)
-    couleur = "#16a34a" if etat_porte["statut"] == "OUVERTE" else "#dc2626"
 
     if visage_existe:
         bloc_visage = f"""
@@ -138,29 +144,51 @@ def interface_mobile():
     else:
         bloc_visage = """
         <p>Visage autorisé : <strong style="color:#fbbf24;">Non configuré ⚠️</strong></p>
-        <form action="/enregistrer-visage" method="post" enctype="multipart/form-data">
-            <input type="file" name="photo" accept="image/*" capture="user" required>
-            <button class="btn-save" type="submit">📸 Enregistrer ce visage</button>
+        <form id="formCam" action="/enregistrer-visage" method="post" enctype="multipart/form-data">
+            <input id="inputCam" type="file" name="photo" accept="image/*" capture="user" style="display:none;" onchange="document.getElementById('formCam').submit();">
+            <button type="button" class="btn-save" onclick="document.getElementById('inputCam').click();">📷 Prendre un selfie (Caméra directe)</button>
+        </form>
+        <form id="formGal" action="/enregistrer-visage" method="post" enctype="multipart/form-data">
+            <input id="inputGal" type="file" name="photo" accept="image/*" style="display:none;" onchange="document.getElementById('formGal').submit();">
+            <button type="button" class="btn-sec" onclick="document.getElementById('inputGal').click();">🖼️ Choisir depuis la galerie / PC</button>
         </form>
         """
 
     logs = charger_logs()
-    if not logs:
-        logs_html = "<p style='color:#94a3b8;'>Aucune activité enregistrée.</p>"
+
+    # 1) CARTE ALERTES INTRUSION (Tentatives bloquées uniquement + Photo)
+    alertes = [l for l in logs if l.get("est_alerte")]
+    if not alertes:
+        alertes_html = "<p style='color:#94a3b8; font-size:14px;'>Aucune tentative bloquée.</p>"
     else:
-        items = []
-        for l in logs:
-            badge_col = "#dc2626" if "BLOQUÉE" in l["statut"] or "REFUSÉ" in l["statut"] else "#16a34a"
-            img_tag = f"<br><img src='{l['photo']}' style='width:100%; max-width:260px; border-radius:8px; margin-top:8px; border:2px solid #dc2626;'>" if l.get("photo") else ""
-            items.append(f"""
-            <div style="background:#0f172a; padding:12px; border-radius:10px; margin-bottom:10px; border-left:4px solid {badge_col};">
-                <div style="font-size:12px; color:#94a3b8;">🕒 {l['date_heure']}</div>
-                <div style="font-weight:bold; margin:4px 0;">{l['statut']}</div>
-                <div style="font-size:13px; color:#cbd5e1;">Méthode : <strong>{l['methode']}</strong></div>
+        a_items = []
+        for a in alertes:
+            img_tag = f"<br><img src='{a['photo']}' style='width:100%; max-width:260px; border-radius:8px; margin-top:8px; border:2px solid #dc2626;'>" if a.get("photo") else ""
+            a_items.append(f"""
+            <div style="background:#0f172a; padding:12px; border-radius:10px; margin-bottom:10px; border-left:4px solid #dc2626;">
+                <div style="font-size:12px; color:#94a3b8;">🕒 {a['date_heure']}</div>
+                <div style="font-weight:bold; color:#f87171; margin:4px 0;">{a['statut']}</div>
+                <div style="font-size:13px; color:#cbd5e1;">Source : <strong>{a['methode']}</strong></div>
                 {img_tag}
             </div>
             """)
-        logs_html = "".join(items)
+        alertes_html = "".join(a_items)
+
+    # 2) CARTE JOURNAL HISTORIQUE (Tout l'historique sans images)
+    if not logs:
+        historique_html = "<p style='color:#94a3b8; font-size:14px;'>Aucun événement enregistré.</p>"
+    else:
+        h_items = []
+        for l in logs:
+            col_b = "#dc2626" if l.get("est_alerte") else ("#3b82f6" if "Visage autorisé" in l["statut"] else "#16a34a")
+            h_items.append(f"""
+            <div style="background:#0f172a; padding:10px 12px; border-radius:8px; margin-bottom:8px; border-left:4px solid {col_b};">
+                <div style="font-size:11px; color:#94a3b8;">🕒 {l['date_heure']}</div>
+                <div style="font-size:14px; font-weight:bold;">{l['statut']}</div>
+                <div style="font-size:12px; color:#cbd5e1;">Détail : {l['methode']}</div>
+            </div>
+            """)
+        historique_html = "".join(h_items)
 
     return f"""
     <!DOCTYPE html>
@@ -179,8 +207,8 @@ def interface_mobile():
             button {{ width: 100%; padding: 13px; border: none; border-radius: 10px; font-size: 15px; font-weight: bold; cursor: pointer; margin-top: 10px; }}
             .btn-open {{ background: #2563eb; color: white; }}
             .btn-save {{ background: #10b981; color: white; }}
+            .btn-sec {{ background: #475569; color: white; }}
             .btn-del {{ background: #ef4444; color: white; }}
-            input[type=file] {{ width: 100%; margin-top: 8px; background: #0f172a; padding: 10px; border-radius: 8px; box-sizing: border-box; }}
         </style>
     </head>
     <body>
@@ -189,7 +217,8 @@ def interface_mobile():
                 <h1>🚪 MaPoignée Connectée</h1>
                 <a href="/logout" class="logout-btn">🔒 Verrouiller</a>
             </div>
-            <p style="text-align:center;">Statut actuel : <span class="badge">{etat_porte["statut"]}</span></p>
+            <p style="text-align:center;">Statut actuel : <span class="badge">{statut_now}</span></p>
+            <p style="text-align:center; font-size:12px; color:#94a3b8; margin:4px 0 0 0;">(Auto-verrouillage après 5s — Servo 90° → 0°)</p>
             <form action="/ouvrir-distance" method="post">
                 <button class="btn-open" type="submit">🔓 Ouvrir la porte à distance</button>
             </form>
@@ -200,9 +229,14 @@ def interface_mobile():
             {bloc_visage}
         </div>
 
+        <div class="card" style="border: 1px solid #7f1d1d;">
+            <h3 style="color:#f87171;">🚨 Alertes Intrusion (Tentatives bloquées)</h3>
+            {alertes_html}
+        </div>
+
         <div class="card">
-            <h3>📋 Journal des tentatives & Alertes</h3>
-            {logs_html}
+            <h3>📋 Journal Historique (Sans images)</h3>
+            {historique_html}
         </div>
     </body>
     </html>
@@ -212,10 +246,9 @@ def interface_mobile():
 def enregistrer_visage():
     if not session.get("connecte"):
         return redirect("/login")
-    if "photo" in request.files:
-        photo = request.files["photo"]
-        photo.save(REF_FACE_PATH)
-        sauvegarder_log("Visage autorisé mis à jour", "Application Mobile")
+    if "photo" in request.files and request.files["photo"].filename != "":
+        request.files["photo"].save(REF_FACE_PATH)
+        sauvegarder_log("Visage autorisé enregistré", "Paramètres (Application Mobile)", est_alerte=False)
     return redirect("/")
 
 @app.route("/supprimer-visage", methods=["POST"])
@@ -224,16 +257,16 @@ def supprimer_visage():
         return redirect("/login")
     if os.path.exists(REF_FACE_PATH):
         os.remove(REF_FACE_PATH)
-        sauvegarder_log("Visage autorisé supprimé", "Application Mobile")
+        sauvegarder_log("Visage autorisé supprimé", "Paramètres (Application Mobile)", est_alerte=False)
     return redirect("/")
 
 @app.route("/ouvrir-distance", methods=["POST"])
 def ouvrir_distance():
     if not session.get("connecte"):
         return redirect("/login")
-    etat_porte["statut"] = "OUVERTE"
     etat_porte["ouverture_demandee"] = True
-    sauvegarder_log("Accès AUTORISÉ (Ouverture manuelle)", "Application Mobile")
+    etat_porte["fin_ouverture"] = time.time() + 5  # Ouvert pendant 5 secondes
+    sauvegarder_log("Accès AUTORISÉ (Ouverture manuelle)", "Application Mobile (Servo 90°)", est_alerte=False)
     return redirect("/")
 
 # --- 2. ROUTES LIBRES POUR L'ESP32-CAM ---
@@ -244,16 +277,15 @@ def verifier_visage():
     img_bytes = request.files["file"].read()
     reconnu, detail = comparer_visages(img_bytes)
     if reconnu:
-        etat_porte["statut"] = "OUVERTE"
-        sauvegarder_log(f"Accès AUTORISÉ ({detail})", "Reconnaissance Faciale")
+        etat_porte["fin_ouverture"] = time.time() + 5
+        sauvegarder_log(f"Accès AUTORISÉ ({detail})", "Reconnaissance Faciale", est_alerte=False)
         return "OK", 200
     else:
-        etat_porte["statut"] = "FERMÉE"
         nom_fichier = f"intrus_{int(datetime.now().timestamp())}.jpg"
         chemin_photo = os.path.join(INTRUS_DIR, nom_fichier)
         with open(chemin_photo, "wb") as f:
             f.write(img_bytes)
-        sauvegarder_log(f"Tentative BLOQUÉE ({detail})", "Reconnaissance Faciale", f"/static/intrus/{nom_fichier}")
+        sauvegarder_log(f"Tentative BLOQUÉE ({detail})", "Reconnaissance Faciale", est_alerte=True, photo_url=f"/static/intrus/{nom_fichier}")
         return "REFUSE", 200
 
 @app.route("/alerte-intrusion", methods=["POST"])
@@ -268,9 +300,16 @@ def alerte_intrusion():
             f.write(img_bytes)
         photo_url = f"/static/intrus/{nom_fichier}"
 
-    etat_porte["statut"] = "FERMÉE"
-    sauvegarder_log("Tentative BLOQUÉE", methode, photo_url)
+    sauvegarder_log("Tentative BLOQUÉE", methode, est_alerte=True, photo_url=photo_url)
     return "ALERTE_ENREGISTREE", 200
+
+@app.route("/acces-valide", methods=["POST"])
+def acces_valide():
+    # Appelé par l'ESP32 quand un badge RFID valide ou une empreinte valide ouvre la porte
+    methode = request.form.get("methode", "Badge RFID / Empreinte")
+    etat_porte["fin_ouverture"] = time.time() + 5
+    sauvegarder_log("Accès AUTORISÉ", methode, est_alerte=False)
+    return "OK", 200
 
 @app.route("/commande-porte", methods=["GET"])
 def commande_porte():

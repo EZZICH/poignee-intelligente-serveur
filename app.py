@@ -1,16 +1,15 @@
-from fastapi import FastAPI, UploadFile, File, Form
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from flask import Flask, request, redirect
 import cv2
 import numpy as np
 from datetime import datetime
 import os
 
-app = FastAPI()
+app = Flask(__name__)
 
-# Dossier temporaire pour le visage de référence
-REF_FACE_PATH = "visage_autorise.jpg"
+# Chemin absolu obligatoire sur PythonAnywhere
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+REF_FACE_PATH = os.path.join(BASE_DIR, "visage_autorise.jpg")
 
-# Mémoire en direct de la porte
 etat_porte = {
     "statut": "FERMÉE",
     "ouverture_demandee": False,
@@ -22,13 +21,12 @@ face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_fronta
 def ajouter_log(message):
     heure = datetime.now().strftime("%H:%M:%S")
     etat_porte["logs"].insert(0, f"[{heure}] {message}")
-    etat_porte["logs"] = etat_porte["logs"][:15]  # Garde les 15 derniers événements
+    etat_porte["logs"] = etat_porte["logs"][:15]
 
 def comparer_visages(img_bytes):
     if not os.path.exists(REF_FACE_PATH):
         return False, "Aucun visage enregistré dans l'application"
 
-    # Lecture image envoyée par ESP32
     nparr = np.frombuffer(img_bytes, np.uint8)
     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
     if img is None:
@@ -39,12 +37,10 @@ def comparer_visages(img_bytes):
     if len(faces) == 0:
         return False, "Aucun visage détecté devant la caméra"
 
-    # Découpe du visage détecté
     (x, y, w, h) = faces[0]
     visage_test = cv2.resize(gray[y:y+h, x:x+w], (100, 100))
     visage_test = cv2.equalizeHist(visage_test)
 
-    # Chargement du visage autorisé
     ref_img = cv2.imread(REF_FACE_PATH, cv2.IMREAD_GRAYSCALE)
     ref_faces = face_cascade.detectMultiScale(ref_img, 1.2, 5)
     if len(ref_faces) > 0:
@@ -54,12 +50,11 @@ def comparer_visages(img_bytes):
         ref_crop = cv2.resize(ref_img, (100, 100))
     ref_crop = cv2.equalizeHist(ref_crop)
 
-    # Comparaison par corrélation d'histogramme + structure
     score = cv2.matchTemplate(visage_test, ref_crop, cv2.TM_CCOEFF_NORMED)[0][0]
     return (score > 0.45), f"Score ressemblance : {score:.2f}"
 
 # --- 1. INTERFACE APPLICATION TÉLÉPHONE ---
-@app.get("/", response_class=HTMLResponse)
+@app.route("/", methods=["GET"])
 def interface_mobile():
     visage_ok = "Enregistré ✅" if os.path.exists(REF_FACE_PATH) else "Non configuré ⚠️"
     logs_html = "".join([f"<li>{l}</li>" for l in etat_porte["logs"]]) or "<li>Aucune activité</li>"
@@ -109,38 +104,40 @@ def interface_mobile():
     </html>
     """
 
-@app.post("/enregistrer-visage")
-async def enregistrer_visage(photo: UploadFile = File(...)):
-    contenu = await photo.read()
-    with open(REF_FACE_PATH, "wb") as f:
-        f.write(contenu)
-    ajouter_log("Nouveau visage autorisé enregistré depuis le téléphone")
-    return HTMLResponse('<meta http-equiv="refresh" content="0; url=/" />')
+@app.route("/enregistrer-visage", methods=["POST"])
+def enregistrer_visage():
+    if "photo" in request.files:
+        photo = request.files["photo"]
+        photo.save(REF_FACE_PATH)
+        ajouter_log("Nouveau visage autorisé enregistré depuis le téléphone")
+    return redirect("/")
 
-@app.post("/ouvrir-distance")
+@app.route("/ouvrir-distance", methods=["POST"])
 def ouvrir_distance():
     etat_porte["statut"] = "OUVERTE"
     etat_porte["ouverture_demandee"] = True
     ajouter_log("Ouverture déclenchée à distance via l'application")
-    return HTMLResponse('<meta http-equiv="refresh" content="0; url=/" />')
+    return redirect("/")
 
 # --- 2. ROUTES POUR L'ESP32-CAM ---
-@app.post("/verifier-visage", response_class=PlainTextResponse)
-async def verifier_visage(file: UploadFile = File(...)):
-    img_bytes = await file.read()
+@app.route("/verifier-visage", methods=["POST"])
+def verifier_visage():
+    if "file" not in request.files:
+        return "REFUSE", 400
+    img_bytes = request.files["file"].read()
     reconnu, detail = comparer_visages(img_bytes)
     if reconnu:
         etat_porte["statut"] = "OUVERTE"
         ajouter_log(f"Accès AUTORISÉ par visage ({detail})")
-        return "OK"
+        return "OK", 200
     else:
         etat_porte["statut"] = "FERMÉE"
         ajouter_log(f"Accès REFUSÉ ({detail})")
-        return "REFUSE"
+        return "REFUSE", 200
 
-@app.get("/commande-porte", response_class=PlainTextResponse)
+@app.route("/commande-porte", methods=["GET"])
 def commande_porte():
     if etat_porte["ouverture_demandee"]:
         etat_porte["ouverture_demandee"] = False
-        return "OUVRIR"
-    return "RIEN"
+        return "OUVRIR", 200
+    return "RIEN", 200

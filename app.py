@@ -1,3 +1,4 @@
+from PIL import Image, ImageOps
 from flask import Flask, request, redirect, session
 import cv2
 import numpy as np
@@ -23,15 +24,21 @@ STATE_FILE = os.path.join(BASE_DIR, "etat_systeme.json")
 
 face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 
-# --- GESTION DE L'ÉTAT GLOBAL (SERVO POIGNÉE VOITURE, BLOCAGES, CONNEXION ESP32) ---
+# --- GESTION DE L'ÉTAT GLOBAL ---
 def charger_etat():
     defaut = {
         "angle": 0,
         "ouverture_demandee": False,
+        "demande_visage": False,
         "bloquer_rfid": False,
         "bloquer_empreinte": False,
-        "dernier_ping_esp32": 0,
-        "refresh_sec": 2  # Actualisation toutes les 2 secondes par défaut
+        "ping_30": 0,
+        "ping_38": 0,
+        "ping_cam": 0,
+        "refresh_sec": 2,
+        "seuil_visage": 0.80,
+        "empreinte_cred_id": "",
+        "empreinte_appareil": ""
     }
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -64,14 +71,48 @@ def sauvegarder_log(statut_texte, methode, est_alerte=False, photo_url=None):
     with open(LOGS_FILE, "w", encoding="utf-8") as f:
         json.dump(logs, f, ensure_ascii=False, indent=2)
 
-# --- RECONNAISSANCE MULTI-VISAGES ---
+# --- RECONNAISSANCE MULTI-VISAGES (MULTI-ANGLE 3 PHOTOS) ---
 def lister_visages_autorises():
     visages = []
     for fichier in sorted(os.listdir(VISAGES_DIR)):
         if fichier.lower().endswith((".jpg", ".jpeg", ".png")):
-            nom = os.path.splitext(fichier)[0].replace("_", " ")
+            base_nom = os.path.splitext(fichier)[0]
+            if len(base_nom) > 2 and base_nom[-2:] in ("_1", "_2", "_3"):
+                nom = base_nom[:-2].replace("_", " ")
+            else:
+                nom = base_nom.replace("_", " ")
             visages.append({"fichier": fichier, "nom": nom})
     return visages
+
+def extraire_signature_visage(gray_face):
+    face = cv2.resize(gray_face, (120, 120))
+    h, w = face.shape
+    face = face[int(h*0.12):int(h*0.92), int(w*0.15):int(w*0.85)]
+    face = cv2.resize(face, (128, 128))
+
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    face = clahe.apply(face)
+
+    centre = face[1:-1, 1:-1]
+    lbp = np.zeros_like(centre, dtype=np.uint8)
+    voisins = [
+        (face[:-2, :-2], 1), (face[:-2, 1:-1], 2), (face[:-2, 2:], 4),
+        (face[1:-1, 2:], 8), (face[2:, 2:], 16), (face[2:, 1:-1], 32),
+        (face[2:, :-2], 64), (face[1:-1, :-2], 128)
+    ]
+    for v, bit in voisins:
+        lbp |= ((v >= centre).astype(np.uint8) * bit)
+
+    histos = []
+    gh, gw = lbp.shape[0] // 6, lbp.shape[1] // 6
+    for i in range(6):
+        for j in range(6):
+            bloc = lbp[i*gh:(i+1)*gh, j*gw:(j+1)*gw]
+            h_bloc, _ = np.histogram(bloc, bins=32, range=(0, 256))
+            h_bloc = h_bloc.astype(np.float32)
+            h_bloc /= (np.linalg.norm(h_bloc) + 1e-6)
+            histos.append(h_bloc)
+    return np.concatenate(histos)
 
 def comparer_visages(img_bytes):
     visages = lister_visages_autorises()
@@ -84,36 +125,42 @@ def comparer_visages(img_bytes):
         return False, "Image illisible"
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    faces = face_cascade.detectMultiScale(gray, 1.2, 5)
+    faces = face_cascade.detectMultiScale(gray, 1.1, 3, minSize=(40, 40))
     if len(faces) == 0:
-        return False, "Aucun visage détecté devant la portière"
+        return False, "Aucun visage détecté"
 
-    (x, y, w, h) = faces[0]
-    visage_test = cv2.resize(gray[y:y+h, x:x+w], (100, 100))
-    visage_test = cv2.equalizeHist(visage_test)
+    (x, y, w, h) = max(faces, key=lambda f: f[2] * f[3])
+    sig_test = extraire_signature_visage(gray[y:y+h, x:x+w])
 
     meilleur_score = 0.0
     meilleur_nom = ""
 
     for v in visages:
         chemin = os.path.join(VISAGES_DIR, v["fichier"])
-        ref_img = cv2.imread(chemin, cv2.IMREAD_GRAYSCALE)
+        try:
+            pil_img = ImageOps.exif_transpose(Image.open(chemin)).convert("L")
+            ref_img = np.array(pil_img)
+        except Exception:
+            ref_img = cv2.imread(chemin, cv2.IMREAD_GRAYSCALE)
         if ref_img is None:
             continue
-        ref_faces = face_cascade.detectMultiScale(ref_img, 1.2, 5)
+
+        ref_faces = face_cascade.detectMultiScale(ref_img, 1.1, 3, minSize=(40, 40))
         if len(ref_faces) > 0:
-            (rx, ry, rw, rh) = ref_faces[0]
-            ref_crop = cv2.resize(ref_img[ry:ry+rh, rx:rx+rw], (100, 100))
+            (rx, ry, rw, rh) = max(ref_faces, key=lambda f: f[2] * f[3])
+            ref_crop = ref_img[ry:ry+rh, rx:rx+rw]
         else:
-            ref_crop = cv2.resize(ref_img, (100, 100))
-        ref_crop = cv2.equalizeHist(ref_crop)
+            ref_crop = ref_img
 
-        score = float(cv2.matchTemplate(visage_test, ref_crop, cv2.TM_CCOEFF_NORMED)[0][0])
-        if score > meilleur_score:
-            meilleur_score = score
-            meilleur_nom = v["nom"]
+        for variante in [ref_crop, cv2.flip(ref_crop, 1)]:
+            sig_ref = extraire_signature_visage(variante)
+            score = float(np.dot(sig_test, sig_ref) / (np.linalg.norm(sig_test) * np.linalg.norm(sig_ref) + 1e-6))
+            if score > meilleur_score:
+                meilleur_score = score
+                meilleur_nom = v["nom"]
 
-    if meilleur_score > 0.45:
+    seuil = float(charger_etat().get("seuil_visage", 0.80))
+    if meilleur_score >= seuil:
         return True, f"{meilleur_nom} (Score : {meilleur_score:.2f})"
     return False, f"Inconnu (Max : {meilleur_score:.2f})"
 
@@ -168,13 +215,25 @@ def interface_mobile():
     etat = charger_etat()
     angle = etat.get("angle", 0)
     refresh_sec = etat.get("refresh_sec", 2)
+    seuil_visage = etat.get("seuil_visage", 0.80)
+    cred_id = etat.get("empreinte_cred_id", "")
+    appareil_nom = etat.get("empreinte_appareil", "Appareil principal")
     meta_refresh = f'<meta http-equiv="refresh" content="{refresh_sec}">' if refresh_sec > 0 else ""
 
-    # Statut connexion ESP32 (ping reçu il y a moins de 12 secondes)
-    esp_en_ligne = (time.time() - etat.get("dernier_ping_esp32", 0)) < 12
-    badge_esp = '<span style="background:#065f46; color:#34d399; padding:5px 10px; border-radius:12px; font-size:12px; font-weight:bold;">🟢 ESP32 Connecté</span>' if esp_en_ligne else '<span style="background:#7f1d1d; color:#fca5a5; padding:5px 10px; border-radius:12px; font-size:12px; font-weight:bold;">🔴 ESP32 Hors ligne</span>'
+    # 3 voyants indépendants : 30 broches, 38 broches, CAM
+    now = time.time()
+    def make_badge(label, ts):
+        en_ligne = (now - ts) < 15
+        if en_ligne:
+            return f'<span style="background:#065f46; color:#34d399; padding:4px 8px; border-radius:10px; font-size:11px; font-weight:bold;">🟢 {label}</span>'
+        return f'<span style="background:#7f1d1d; color:#fca5a5; padding:4px 8px; border-radius:10px; font-size:11px; font-weight:bold;">🔴 {label}</span>'
 
-    # Statut réel de la poignée de voiture selon l'angle du servomoteur
+    badges_esp = (
+        make_badge("30 broches", etat.get("ping_30", 0)) + " " +
+        make_badge("38 broches", etat.get("ping_38", 0)) + " " +
+        make_badge("CAM", etat.get("ping_cam", 0))
+    )
+
     if angle >= 45:
         statut_now = f"🔓 PORTIÈRE DÉVERROUILLÉE (Angle : {angle}°)"
         couleur = "#16a34a"
@@ -182,9 +241,12 @@ def interface_mobile():
         statut_now = f"🔒 PORTIÈRE VERROUILLÉE (Angle : {angle}°)"
         couleur = "#dc2626"
 
-    info_commande = "<p style='color:#fbbf24; font-size:12px; text-align:center;'>⏳ Ordre d'ouverture envoyé au véhicule, en attente du servomoteur...</p>" if etat.get("ouverture_demandee") else ""
+    info_commande = ""
+    if etat.get("ouverture_demandee"):
+        info_commande = "<p style='color:#fbbf24; font-size:12px; text-align:center;'>⏳ Ordre d'ouverture envoyé au véhicule, en attente du servomoteur...</p>"
+    elif etat.get("demande_visage"):
+        info_commande = "<p style='color:#38bdf8; font-size:12px; text-align:center;'>📸 Demande de reconnaissance faciale envoyée à la caméra...</p>"
 
-    # Boutons Mode Blocage (Clé/Badge RFID et Empreinte séparés)
     rfid_bloque = etat.get("bloquer_rfid", False)
     emp_bloque = etat.get("bloquer_empreinte", False)
     btn_rfid_txt = "🔓 Réactiver Clés / Badges RFID" if rfid_bloque else "🚫 Bloquer Clés / Badges RFID"
@@ -192,7 +254,9 @@ def interface_mobile():
     btn_emp_txt = "🔓 Réactiver Empreintes" if emp_bloque else "🚫 Bloquer Empreintes"
     btn_emp_col = "#dc2626" if emp_bloque else "#334155"
 
-    # Liste des conducteurs / visages enregistrés
+    statut_emp_col = "#4ade80" if cred_id else "#fbbf24"
+    statut_emp_txt = f"🔒 Verrouillée sur : {appareil_nom}" if cred_id else "Aucun appareil associé"
+
     visages = lister_visages_autorises()
     if visages:
         v_cards = []
@@ -216,7 +280,6 @@ def interface_mobile():
 
     logs = charger_logs()
 
-    # 1) CARTE ALERTES INTRUSION (Tentatives bloquées uniquement + Photo)
     alertes = [l for l in logs if l.get("est_alerte")]
     if not alertes:
         alertes_html = "<p style='color:#94a3b8; font-size:14px;'>✅ Aucune tentative d'effraction détectée.</p>"
@@ -234,7 +297,6 @@ def interface_mobile():
             """)
         alertes_html = "".join(a_items)
 
-    # 2) CARTE JOURNAL HISTORIQUE (Tout l'historique sans images)
     if not logs:
         historique_html = "<p style='color:#94a3b8; font-size:14px;'>Aucun événement enregistré.</p>"
     else:
@@ -262,21 +324,23 @@ def interface_mobile():
             .card {{ background: #1e293b; border-radius: 14px; padding: 18px; margin-bottom: 16px; box-shadow: 0 4px 10px rgba(0,0,0,0.3); }}
             h1 {{ font-size: 20px; margin: 10px 0 0 0; }}
             h3 {{ margin-top: 0; font-size: 17px; }}
-            .top-bar {{ display: flex; justify-content: space-between; align-items: center; }}
+            .top-bar {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }}
+            .badges-esp {{ display: flex; gap: 4px; flex-wrap: wrap; }}
             .logout-btn {{ background: #334155; color: #e2e8f0; text-decoration: none; padding: 6px 10px; border-radius: 8px; font-size: 12px; }}
             .badge {{ display: inline-block; padding: 8px 14px; border-radius: 20px; background: {couleur}; font-weight: bold; font-size: 13px; }}
             button {{ width: 100%; padding: 13px; border: none; border-radius: 10px; font-size: 15px; font-weight: bold; cursor: pointer; margin-top: 10px; color: white; }}
             .btn-open {{ background: #2563eb; }}
+            .btn-face {{ background: #0284c7; }}
             .btn-save {{ background: #10b981; }}
             .btn-clear {{ background: #475569; font-size: 13px; padding: 10px; }}
-            input[type=file], input[type=text], select {{ width: 100%; margin-top: 8px; background: #0f172a; padding: 10px; border-radius: 8px; box-sizing: border-box; color: white; border: 1px solid #334155; }}
+            input[type=file], input[type=text], input[type=number], select {{ width: 100%; margin-top: 8px; background: #0f172a; padding: 10px; border-radius: 8px; box-sizing: border-box; color: white; border: 1px solid #334155; }}
             .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }}
         </style>
     </head>
     <body>
         <div class="card">
             <div class="top-bar">
-                {badge_esp}
+                <div class="badges-esp">{badges_esp}</div>
                 <a href="/logout" class="logout-btn">🔒 Verrouiller</a>
             </div>
             <h1>🚗 Poignée Intelligente Auto</h1>
@@ -285,6 +349,109 @@ def interface_mobile():
             <form action="/ouvrir-distance" method="post">
                 <button class="btn-open" type="submit">🔑 Déverrouiller la portière à distance</button>
             </form>
+            <form action="/demander-visage" method="post">
+                <button class="btn-face" type="submit">📸 Lancer Reconnaissance Faciale</button>
+            </form>
+        </div>
+
+        <div class="card">
+            <h3>👆 Empreinte digitale (Appareil unique)</h3>
+            <p style="font-size:12px; color:#94a3b8; margin-top:0;">
+                Statut : <strong style="color:{statut_emp_col};">{statut_emp_txt}</strong>
+            </p>
+            <div class="grid-2">
+                <button type="button" class="btn-save" style="font-size:13px;" onclick="associerAppareil()">➕ Associer l&#39;appareil</button>
+                <button type="button" class="btn-open" style="font-size:13px;" onclick="scannerEmpreinte()">👆 Scanner mon doigt</button>
+            </div>
+            <p id="msgEmpreinte" style="font-size:13px; text-align:center; margin-top:10px; font-weight:bold;"></p>
+            <script>
+            const SERVER_CRED_ID = "{cred_id}";
+            function randomBytes(len) {{
+                const arr = new Uint8Array(len);
+                window.crypto.getRandomValues(arr);
+                return arr;
+            }}
+            async function associerAppareil() {{
+                const msg = document.getElementById("msgEmpreinte");
+                if (SERVER_CRED_ID !== "") {{
+                    msg.style.color = "#f87171";
+                    msg.innerText = "🔒 Déjà verrouillé sur un autre appareil ! (Réinitialisation via Bash uniquement)";
+                    return;
+                }}
+                if (!window.PublicKeyCredential) {{
+                    msg.style.color = "#f87171";
+                    msg.innerText = "❌ Navigateur incompatible avec la biométrie.";
+                    return;
+                }}
+                try {{
+                    msg.style.color = "#fbbf24";
+                    msg.innerText = "⏳ Validez avec votre doigt sur cet appareil...";
+                    const cred = await navigator.credentials.create({{
+                        publicKey: {{
+                            challenge: randomBytes(32),
+                            rp: {{ name: "MaPoignee Auto", id: window.location.hostname }},
+                            user: {{ id: randomBytes(16), name: "conducteur", displayName: "Conducteur" }},
+                            pubKeyCredParams: [{{ alg: -7, type: "public-key" }}],
+                            authenticatorSelection: {{ authenticatorAttachment: "platform", userVerification: "required" }},
+                            timeout: 30000
+                        }}
+                    }});
+                    const credB64 = btoa(String.fromCharCode(...new Uint8Array(cred.rawId)));
+                    const form = new URLSearchParams();
+                    form.append("cred_id", credB64);
+                    form.append("appareil", /iPhone|iPad|Android/i.test(navigator.userAgent) ? "Téléphone" : "Ordinateur");
+                    const resp = await fetch("/associer-empreinte", {{ method: "POST", body: form }});
+                    const txt = await resp.text();
+                    if (txt === "DEJA_VERROUILLE") {{
+                        msg.style.color = "#f87171";
+                        msg.innerText = "🔒 Refusé : déjà verrouillé sur un autre appareil !";
+                    }} else {{
+                        msg.style.color = "#4ade80";
+                        msg.innerText = "✅ Appareil associé et verrouillé !";
+                    }}
+                    setTimeout(() => window.location.reload(), 1200);
+                }} catch (e) {{
+                    msg.style.color = "#f87171";
+                    msg.innerText = "❌ Association annulée ou échouée.";
+                }}
+            }}
+            async function scannerEmpreinte() {{
+                const msg = document.getElementById("msgEmpreinte");
+                if (SERVER_CRED_ID === "") {{
+                    msg.style.color = "#fbbf24";
+                    msg.innerText = "⚠️ Aucun appareil associé. Cliquez sur Associer l&#39;appareil.";
+                    return;
+                }}
+                const credBytes = Uint8Array.from(atob(SERVER_CRED_ID), c => c.charCodeAt(0));
+                try {{
+                    msg.style.color = "#fbbf24";
+                    msg.innerText = "⏳ Posez votre doigt autorisé...";
+                    await navigator.credentials.get({{
+                        publicKey: {{
+                            challenge: randomBytes(32),
+                            allowCredentials: [{{ id: credBytes, type: "public-key" }}],
+                            userVerification: "required",
+                            timeout: 30000
+                        }}
+                    }});
+                    const r = await fetch("/empreinte-valide", {{ method: "POST" }});
+                    const txt = await r.text();
+                    if (txt === "BLOQUE") {{
+                        msg.style.color = "#f87171";
+                        msg.innerText = "🚫 Empreinte valide mais MODE BLOCAGE ACTIF !";
+                    }} else {{
+                        msg.style.color = "#4ade80";
+                        msg.innerText = "✅ Empreinte VALIDE : Accès autorisé !";
+                    }}
+                    setTimeout(() => window.location.reload(), 1200);
+                }} catch (e) {{
+                    msg.style.color = "#f87171";
+                    msg.innerText = "❌ Empreinte REFUSÉE ou mauvais appareil !";
+                    await fetch("/empreinte-refusee", {{ method: "POST" }});
+                    setTimeout(() => window.location.reload(), 1200);
+                }}
+            }}
+            </script>
         </div>
 
         <div class="card">
@@ -297,6 +464,13 @@ def interface_mobile():
                     <button type="submit" style="background:{btn_emp_col}; font-size:13px;">{btn_emp_txt}</button>
                 </form>
             </div>
+            <form action="/set-seuil" method="post" style="margin-top:12px;">
+                <label style="font-size:12px; color:#94a3b8;">🎯 Seuil de tolérance faciale (ex: 0.80) :</label>
+                <div style="display:flex; gap:8px;">
+                    <input type="number" name="seuil" step="0.01" min="0.50" max="0.99" value="{seuil_visage}" required>
+                    <button type="submit" style="width:auto; margin-top:8px; padding:10px 14px; background:#10b981; font-size:13px;">OK</button>
+                </div>
+            </form>
             <form action="/set-refresh" method="post" style="margin-top:12px;">
                 <label style="font-size:12px; color:#94a3b8;">⏱️ Actualisation en direct de l'état :</label>
                 <div style="display:flex; gap:8px;">
@@ -346,9 +520,14 @@ def enregistrer_visage():
     nom = request.form.get("nom", "Conducteur").strip()
     nom_propre = "".join(c for c in nom if c.isalnum() or c in (" ", "-", "_")).strip().replace(" ", "_") or "Conducteur"
     if "photo" in request.files and request.files["photo"].filename != "":
-        chemin = os.path.join(VISAGES_DIR, f"{nom_propre}.jpg")
+        index_photo = 1
+        while os.path.exists(os.path.join(VISAGES_DIR, f"{nom_propre}_{index_photo}.jpg")) and index_photo <= 3:
+            index_photo += 1
+        if index_photo > 3:
+            index_photo = 1
+        chemin = os.path.join(VISAGES_DIR, f"{nom_propre}_{index_photo}.jpg")
         request.files["photo"].save(chemin)
-        sauvegarder_log(f"✅ Conducteur ajouté : {nom}", "Paramètres (Application Mobile)", est_alerte=False)
+        sauvegarder_log(f"✅ Photo {index_photo}/3 ajoutée : {nom}", "Paramètres (Multi-angle)", est_alerte=False)
     return redirect("/")
 
 @app.route("/supprimer-visage", methods=["POST"])
@@ -372,6 +551,53 @@ def ouvrir_distance():
     sauvegarder_log("🔑 Ordre déverrouillage portière envoyé", "Application Mobile (En attente servo)", est_alerte=False)
     return redirect("/")
 
+@app.route("/demander-visage", methods=["POST"])
+def demander_visage():
+    if not session.get("connecte"):
+        return redirect("/login")
+    etat = charger_etat()
+    etat["demande_visage"] = True
+    sauvegarder_etat(etat)
+    sauvegarder_log("📸 Demande reconnaissance faciale envoyée", "Application Mobile", est_alerte=False)
+    return redirect("/")
+
+@app.route("/associer-empreinte", methods=["POST"])
+def associer_empreinte():
+    if not session.get("connecte"):
+        return "NON_CONNECTE", 403
+    etat = charger_etat()
+    if etat.get("empreinte_cred_id"):
+        return "DEJA_VERROUILLE", 200
+    cred_id = request.form.get("cred_id", "").strip()
+    appareil = request.form.get("appareil", "Appareil").strip()
+    if not cred_id:
+        return "ERREUR", 400
+    etat["empreinte_cred_id"] = cred_id
+    etat["empreinte_appareil"] = appareil
+    sauvegarder_etat(etat)
+    sauvegarder_log(f"🔒 Empreinte verrouillée sur : {appareil}", "Sécurité (Appareil Unique)", est_alerte=False)
+    return "OK", 200
+
+@app.route("/empreinte-valide", methods=["POST"])
+def empreinte_valide():
+    if not session.get("connecte"):
+        return "NON_CONNECTE", 403
+    etat = charger_etat()
+    if etat.get("bloquer_empreinte", False):
+        sauvegarder_log("Tentative BLOQUÉE (Empreinte valide mais mode blocage actif)", "Empreinte digitale", est_alerte=True)
+        return "BLOQUE", 200
+    etat["ouverture_demandee"] = True
+    sauvegarder_etat(etat)
+    sauvegarder_log("✅ Accès AUTORISÉ", "Empreinte digitale", est_alerte=False)
+    return "OK", 200
+
+@app.route("/empreinte-refusee", methods=["POST"])
+def empreinte_refusee():
+    if not session.get("connecte"):
+        return "NON_CONNECTE", 403
+    sauvegarder_log("Tentative BLOQUÉE (Doigt non reconnu ou mauvais appareil)", "Empreinte digitale", est_alerte=True)
+    return "REFUSE", 200
+
 @app.route("/toggle-rfid", methods=["POST"])
 def toggle_rfid():
     if not session.get("connecte"):
@@ -392,6 +618,21 @@ def toggle_empreinte():
     sauvegarder_etat(etat)
     msg = "🚫 Sécurité : Empreintes BLOQUÉES" if etat["bloquer_empreinte"] else "✅ Sécurité : Empreintes RÉACTIVÉES"
     sauvegarder_log(msg, "Application Mobile", est_alerte=False)
+    return redirect("/")
+
+@app.route("/set-seuil", methods=["POST"])
+def set_seuil():
+    if not session.get("connecte"):
+        return redirect("/login")
+    try:
+        val = float(request.form.get("seuil", 0.80))
+        val = max(0.50, min(0.99, round(val, 2)))
+    except ValueError:
+        val = 0.80
+    etat = charger_etat()
+    etat["seuil_visage"] = val
+    sauvegarder_etat(etat)
+    sauvegarder_log(f"🎯 Seuil facial réglé à {val:.2f}", "Paramètres (Application Mobile)", est_alerte=False)
     return redirect("/")
 
 @app.route("/set-refresh", methods=["POST"])
@@ -417,7 +658,52 @@ def effacer_historique():
         os.remove(os.path.join(INTRUS_DIR, f))
     return redirect("/")
 
-# --- 2. ROUTES LIBRES POUR L'ESP32 ---
+# --- 2. ROUTES LIBRES POUR LES 3 ESP32 ---
+@app.route("/ping/<node>", methods=["GET", "POST"])
+def ping_node(node):
+    etat = charger_etat()
+    now = time.time()
+    if node == "30":
+        etat["ping_30"] = now
+    elif node == "38":
+        etat["ping_38"] = now
+    elif node == "cam":
+        etat["ping_cam"] = now
+    sauvegarder_etat(etat)
+    return "OK", 200
+
+@app.route("/commande-porte", methods=["GET"])
+def commande_porte():
+    etat = charger_etat()
+    src = request.args.get("src", "30")
+    if src == "cam":
+        etat["ping_cam"] = time.time()
+    elif src == "38":
+        etat["ping_38"] = time.time()
+    else:
+        etat["ping_30"] = time.time()
+
+    if etat.get("ouverture_demandee"):
+        etat["ouverture_demandee"] = False
+        sauvegarder_etat(etat)
+        return "OUVRIR", 200
+    if etat.get("demande_visage"):
+        etat["demande_visage"] = False
+        sauvegarder_etat(etat)
+        return "VISAGE", 200
+
+    sauvegarder_etat(etat)
+    return "RIEN", 200
+
+@app.route("/etat-securite", methods=["GET"])
+def etat_securite():
+    etat = charger_etat()
+    etat["ping_30"] = time.time()
+    sauvegarder_etat(etat)
+    rfid_val = 1 if etat.get("bloquer_rfid") else 0
+    emp_val = 1 if etat.get("bloquer_empreinte") else 0
+    return f"RFID_BLOQUE={rfid_val};EMP_BLOQUE={emp_val}", 200
+
 @app.route("/etat-servo", methods=["POST"])
 def etat_servo():
     try:
@@ -426,14 +712,24 @@ def etat_servo():
         angle = 0
     etat = charger_etat()
     etat["angle"] = angle
-    etat["dernier_ping_esp32"] = time.time()
+    etat["ping_30"] = time.time()
+    etat["ping_38"] = time.time()
     sauvegarder_etat(etat)
     return f"ANGLE_{angle}_ENREGISTRE", 200
+
+@app.route("/acces-valide", methods=["POST"])
+def acces_valide():
+    etat = charger_etat()
+    etat["ping_30"] = time.time()
+    sauvegarder_etat(etat)
+    methode = request.form.get("methode", "Badge RFID / Empreinte")
+    sauvegarder_log("✅ Accès AUTORISÉ", methode, est_alerte=False)
+    return "OK", 200
 
 @app.route("/verifier-visage", methods=["POST"])
 def verifier_visage():
     etat = charger_etat()
-    etat["dernier_ping_esp32"] = time.time()
+    etat["ping_cam"] = time.time()
     sauvegarder_etat(etat)
 
     if "file" not in request.files:
@@ -448,4 +744,24 @@ def verifier_visage():
         chemin_photo = os.path.join(INTRUS_DIR, nom_fichier)
         with open(chemin_photo, "wb") as f:
             f.write(img_bytes)
-        sauveg
+        sauvegarder_log(f"Tentative BLOQUÉE ({detail})", "Reconnaissance Faciale", est_alerte=True, photo_url=f"/static/intrus/{nom_fichier}")
+        return "REFUSE", 200
+
+@app.route("/alerte-intrusion", methods=["POST"])
+def alerte_intrusion():
+    etat = charger_etat()
+    methode = request.form.get("methode", "Badge RFID / Empreinte")
+    photo_url = None
+    if "file" in request.files:
+        etat["ping_cam"] = time.time()
+        img_bytes = request.files["file"].read()
+        nom_fichier = f"intrus_{int(datetime.now().timestamp())}.jpg"
+        chemin_photo = os.path.join(INTRUS_DIR, nom_fichier)
+        with open(chemin_photo, "wb") as f:
+            f.write(img_bytes)
+        photo_url = f"/static/intrus/{nom_fichier}"
+    else:
+        etat["ping_30"] = time.time()
+    sauvegarder_etat(etat)
+    sauvegarder_log("Tentative BLOQUÉE", methode, est_alerte=True, photo_url=photo_url)
+    return "ALERTE_ENREGISTREE", 200
